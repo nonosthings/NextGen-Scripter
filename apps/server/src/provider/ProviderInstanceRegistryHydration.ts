@@ -11,6 +11,7 @@ import {
 import * as NodeUtil from "node:util";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -127,6 +128,43 @@ const seedDevReplayInstance = Effect.fn("ProviderInstanceRegistryHydration.seedD
   },
 );
 
+const NEXTGEN_INSTANCE_ID = ProviderInstanceId.make("nextgen");
+
+/** Lists the NextGen model as a provider: this server's own binary runs its chat-only ACP agent. */
+export const seedNextGenInstance = Effect.fn(
+  "ProviderInstanceRegistryHydration.seedNextGenInstance",
+)(function* () {
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const invocation = yield* resolveSelfInvocation();
+  const commandPath = invocation.command;
+  const commandArgs = selfInvocationArgs(invocation, [
+    "__nextgen-acp",
+    path.join(stateDir, "nextgen-sessions"),
+  ]);
+  const serverSettings = yield* Settings.ServerSettingsService;
+  const existing = (yield* serverSettings.getSettings).providerInstances[NEXTGEN_INSTANCE_ID];
+  const existingConfig = existing?.config as Record<string, unknown> | undefined;
+  // Rewritten only when stale: an app update or a moved checkout changes the paths.
+  if (
+    existingConfig?.commandPath === commandPath &&
+    NodeUtil.isDeepStrictEqual(existingConfig.commandArgs, commandArgs)
+  ) {
+    return;
+  }
+  // Keeps user edits, such as the server address or turning the provider off.
+  yield* serverSettings.updateProviderInstance({
+    operation: "upsert",
+    instanceId: NEXTGEN_INSTANCE_ID,
+    instance: {
+      displayName: "NextGen",
+      ...existing,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      config: { ...existingConfig, source: "local", commandPath, commandArgs },
+    },
+  });
+});
+
 // A label is display-only, so only kind and config can change what a vault returns.
 const vaultConfigs = (settings: ServerSettings) =>
   Object.entries(settings.secretProviders).map(([id, { kind, config }]) => [id, kind, config]);
@@ -181,6 +219,9 @@ export const layer: Layer.Layer<
     const serverSettings = yield* Settings.ServerSettingsService;
     yield* seedDevReplayInstance().pipe(
       Effect.catchCause((cause) => Effect.logWarning("Dev replay agent unavailable", cause)),
+    );
+    yield* seedNextGenInstance().pipe(
+      Effect.catchCause((cause) => Effect.logWarning("NextGen provider unavailable", cause)),
     );
     // Subscribe before the seed read so saves during registry construction are queued.
     const settingsChanges = yield* serverSettings.subscribeChanges;
