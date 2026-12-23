@@ -7,16 +7,19 @@ import {
   SecretProviderKind,
   type ServerSettings,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vite-plus/test";
+import * as ServerConfig from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import {
   deriveProviderInstanceConfigMap,
   layerSettingsWatcher,
+  seedNextGenInstance,
 } from "./ProviderInstanceRegistryHydration.ts";
 import { ProviderInstanceRegistryMutator } from "./ProviderInstanceRegistryMutator.ts";
 
@@ -107,5 +110,47 @@ describe("layerSettingsWatcher", () => {
         yield* change(yield* settings.updateSettings({ secretProviders: provider("Renamed") }));
         expect(reloads()).toBe(1);
       }).pipe(Effect.scoped, Effect.provide(ServerSettingsService.layerTest())),
+  );
+});
+
+describe("seedNextGenInstance", () => {
+  effectIt.effect("repairs stale paths and keeps the user's edits", () =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettingsService;
+      const nextgen = ProviderInstanceId.make("nextgen");
+      const read = settings.getSettings.pipe(
+        Effect.map(({ providerInstances }) => providerInstances[nextgen]!),
+      );
+
+      yield* seedNextGenInstance();
+      const seeded = yield* read;
+      expect(seeded.driver).toBe("acpRegistry");
+
+      const edited = {
+        ...seeded,
+        displayName: "My model",
+        enabled: false,
+        environment: [
+          { name: "NEXTGEN_BASE_URL", value: "http://127.0.0.1:9999/v1", sensitive: false },
+        ],
+      };
+      yield* settings.updateProviderInstance({
+        operation: "upsert",
+        instanceId: nextgen,
+        instance: {
+          ...edited,
+          config: { ...(seeded.config as object), commandPath: "/old/node" },
+        },
+      });
+      yield* seedNextGenInstance();
+      expect(yield* read).toMatchObject(edited);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ServerSettingsService.layerTest(),
+          ServerConfig.layerTest(process.cwd(), { prefix: "nextgen-seed-test-" }),
+        ).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
   );
 });
